@@ -27,10 +27,10 @@ Installing also lets Chrome mark the app's storage as *persistent*, so it isn't 
 
 | Screen | What it does |
 |---|---|
-| **Overview** | Time range 1M / 6M / 1Y / All. Shows today's log progress, the latest lab result per test with out-of-range flags, and key metric tiles (latest, average, sparkline). Star metrics on the Wearables or Log history screens to choose the tiles. |
-| **Labs** | Add, edit and delete results (test, value, units, reference low/high, date, notes). **+ Visit** enters every result from one doctor visit or lab report at once (see below). The list is grouped by test and flags High ▲ / Low ▼. Each test has a trend chart with the reference range shaded and out-of-range points in red, plus a data table for screen readers. |
+| **Overview** | Time range 1M / 6M / 1Y / All (remembered). Shows a backup reminder when the last backup is over 30 days old, today's log progress, the latest lab result for every test (whatever the time range) with out-of-range flags and the change since the previous result, tests due for a retest, and key metric tiles (latest, average, change against the previous period, sparkline). Star metrics on the Wearables or Log history screens to choose the tiles. |
+| **Labs** | Add, edit and delete results (test, value, units, reference low/high, date, notes). A value can be a number or text such as `<5` or `Negative`; text results are listed but not charted. **+ Visit** enters every result from one doctor visit or lab report at once (see below). The list is grouped by test, flags High ▲ / Low ▼, shows the change since the previous result in the same units, and points out test names that look like duplicates. Each test has a trend chart (tap it to read a value) with the reference range shaded and out-of-range points in red, plus a data table for screen readers. Only results in the latest units are charted. A test can have a retest reminder (every 1 to 24 months) and can be renamed or merged into another test. |
 | **Log** | Define your own fields: number (with unit and step), scale 1–10, yes/no, or text. The quick-entry screen has big buttons within thumb reach and saves on every tap. Tap a selected button again to clear it. History shows charts and yes/no rates. Fields can be reordered, archived (keeps history) or deleted. |
-| **Wearables** | CSV import (several files at once, Samsung Health supported) with a column mapping you set once and the app saves (see below). One chart per metric. Rename/merge a metric, or delete all of its data. |
+| **Wearables** | CSV import (several files at once, Samsung Health supported) with a column mapping you set once and the app saves (see below). One chart per metric, with units and an optional 7-day average line; tap a chart to read a value. Hide metrics you don't look at, rename/merge a metric, or delete all of its data. |
 | **Settings** | Export/import backup, PIN lock, theme (system/light/dark), demo data, storage status, delete everything. |
 
 ## Back up your data
@@ -43,7 +43,16 @@ Because the data lives only on the phone, **uninstalling the app or clearing Chr
    - **Merge** adds records to what's already there. A record with the same id (or the same metric and day) is updated.
    - **Replace** deletes the current data first.
 
-Settings shows the date of your last backup. The PIN is never included in a backup.
+Settings shows the date of your last backup, and Overview reminds you when it is more than 30 days old. The PIN is never included in a backup.
+
+**Protected backups.** Under **Settings → Protect the backup with a passphrase** you can encrypt the file (AES-256-GCM, key from the passphrase by PBKDF2-SHA-256 with 310,000 iterations). It saves as `health-backup-YYYY-MM-DD-protected.json`. Importing it asks for the passphrase. Without the passphrase the file cannot be read, and the passphrase cannot be recovered, so keep it somewhere safe. The file looks like this:
+
+```json
+{ "format": "health-dashboard-encrypted-backup", "version": 1, "exportedAt": "…",
+  "kdf": { "name": "PBKDF2", "hash": "SHA-256", "iterations": 310000, "salt": "base64" },
+  "cipher": { "name": "AES-GCM", "iv": "base64" },
+  "data": "base64 of the encrypted backup JSON" }
+```
 
 ## Backup / import file format
 
@@ -65,7 +74,9 @@ A backup is one UTF-8 JSON object. You can also prepare one elsewhere (in a spre
   "labs": [{
     "id": "optional-any-string",          // optional; generated if missing. Same id = update on merge
     "test": "Vitamin D",                  // required
-    "value": 68,                          // required, number
+    "value": 68,                          // a number; or null/omitted with "text" below
+    "text": "",                           // optional text result, e.g. "<5" or "Negative" (used when value is not a number;
+                                          //   a non-numeric "value" string is also kept as text)
     "units": "nmol/L",                    // optional
     "low": 50,                            // optional reference low  (number or null)
     "high": 125,                          // optional reference high (number or null)
@@ -99,7 +110,12 @@ A backup is one UTF-8 JSON object. You can also prepare one elsewhere (in a spre
 
   "settings": {                           // optional
     "csvMappings": [],                    // saved CSV column mappings (as exported)
-    "overviewKeys": ["metric:resting_hr", "log:mood"]   // starred overview tiles
+    "overviewKeys": ["metric:resting_hr", "log:mood"],  // starred overview tiles
+    "labSchedule": { "Vitamin D": 6 },    // retest every N months (1–120), by test name
+    "hiddenMetrics": ["steps"],           // wearable metrics hidden on the Wearables screen
+    "metricsSmooth": true,                // show the 7-day average line
+    "overviewRange": "1m",                // "1m" | "6m" | "1y" | "all"
+    "metricsRange": "6m"
   }
 }
 ```
@@ -138,7 +154,7 @@ The mapping is saved under the file's exact header row. With **Import files with
 
 HRV isn't imported: Samsung's `hrv` CSV holds no values (they are in the export's `jsons` folder).
 
-Fake examples in the Samsung layout: [`fake-samsung-heart_rate…csv`](sample-data/fake-samsung-heart_rate.20250430120000.csv) and [`fake-samsung-step_daily_trend…csv`](sample-data/fake-samsung-step_daily_trend.20250430120000.csv).
+Fake examples in the Samsung layout: [`fake-com.samsung.shealth.tracker.heart_rate…csv`](sample-data/fake-com.samsung.shealth.tracker.heart_rate.20250430120000.csv) and [`fake-com.samsung.shealth.step_daily_trend…csv`](sample-data/fake-com.samsung.shealth.step_daily_trend.20250430120000.csv).
 
 ## Files from OneDrive (no setup)
 On Android, the app's file pickers can open files **straight from the OneDrive app**: tap **Browse** and choose **OneDrive**. Nothing needs registering, and the app only reads the files you pick.
@@ -158,7 +174,8 @@ One JSON file per report. Rows use the same rules as the backup format's `labs` 
   "version": 1,
   "source": "01_Pathology/report-name.pdf",
   "labs": [
-    { "test": "Ferritin", "value": 45, "units": "ug/L", "low": 30, "high": 300, "date": "2026-03-12", "notes": "Lab name" }
+    { "test": "Ferritin", "value": 45, "units": "ug/L", "low": 30, "high": 300, "date": "2026-03-12", "notes": "Lab name" },
+    { "test": "Urine protein", "text": "Negative", "date": "2026-03-12" }
   ]
 }
 ```

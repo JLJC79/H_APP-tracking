@@ -203,6 +203,15 @@ details > summary { cursor: pointer; color: var(--accent); font-weight: 600; min
 .chart .pt { fill: var(--series); }
 .chart .pt.out { fill: var(--danger); }
 .chart .empty { fill: var(--muted); font-size: 13px; }
+.chart .line.faint { opacity: .35; stroke-width: 1.5; }
+.chart .line.smooth { stroke-width: 2.5; }
+.chart .cursor { stroke: var(--text, currentColor); stroke-width: 1; opacity: .5; pointer-events: none; }
+.chart .cursor-dot { fill: none; stroke: var(--text, currentColor); stroke-width: 1.5; pointer-events: none; }
+.chart svg { cursor: crosshair; touch-action: pan-y; }
+.chart:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.chart-readout { font-size: .85rem; margin: .25rem 0 0; min-height: 1.3em; font-variant-numeric: tabular-nums; }
+.change { color: var(--muted); font-size: .8rem; white-space: nowrap; }
+.notice { border-left: 4px solid var(--accent); }
 .chart-legend { font-size: .8rem; color: var(--muted); display: flex; gap: 1rem; flex-wrap: wrap; margin-top: .25rem; }
 .chart-legend .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: .3rem; }
 
@@ -263,3 +272,6 @@ details > summary { cursor: pointer; color: var(--accent); font-weight: 600; min
 .visit-row.row-error { border-left: 3px solid var(--danger); padding-left: .5rem; }
 /* Long file names (Samsung exports) must wrap rather than widen the page. */
 .list li > .grow, .card .muted, .card p { min-width: 0; overflow-wrap: anywhere; }
+
+.visually-hidden { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.tile .change { white-space: normal; }

@@ -3,7 +3,7 @@
 // Used by Labs → Import lab file and by OneDrive sync.
 import { getAll, putMany, getSetting, setSetting } from './db.js';
 import { validateBackup, FORMAT, VERSION } from './backup.js';
-import { esc, fmtDate, fmtNum, rangeText, rangeStatus, statusBadge, todayISO } from './util.js';
+import { esc, fmtDate, labValue, rangeText, rangeStatus, statusBadge, todayISO } from './util.js';
 
 export const LABS_FORMAT = 'health-dashboard-labs';
 
@@ -21,14 +21,15 @@ export async function prepareLabFile(name, text) {
   const f = parseLabFile(text);
   const existing = await getAll('labs');
   const known = new Set(existing.map((l) => l.test.toLowerCase()));
-  const same = new Set(existing.map((l) => `${l.test.toLowerCase()}|${l.date}|${l.value}`));
+  const key = (l) => `${l.test.toLowerCase()}|${l.date}|${l.value ?? String(l.text || '').toLowerCase()}`;
+  const same = new Set(existing.map(key));
   return {
     name, source: f.source, skipped: f.skipped,
     previously: await importedBefore(name),
     rows: f.labs.map((l) => ({
       ...l,
       newTest: !known.has(l.test.toLowerCase()),
-      duplicate: same.has(`${l.test.toLowerCase()}|${l.date}|${l.value}`),
+      duplicate: same.has(key(l)),
     })),
   };
 }
@@ -44,7 +45,7 @@ export function labFileCard(f, fi) {
     <ul class="list">${f.rows.map((r, i) => `<li>
       <label class="check grow" style="font-weight:400">
         <input type="checkbox" data-row="${i}" ${r.duplicate ? '' : 'checked'}>
-        <span><strong>${esc(r.test)}</strong> <span class="num">${fmtNum(r.value)} ${esc(r.units)}</span><br>
+        <span><strong>${esc(r.test)}</strong> <span class="num">${esc(labValue(r))} ${esc(r.units)}</span><br>
           <small>${fmtDate(r.date)} · ref ${esc(rangeText(r.low, r.high))}${r.notes ? ` · ${esc(r.notes)}` : ''}</small>
           ${r.newTest ? '<br><small class="badge">New test name</small>' : ''}
           ${r.duplicate ? '<br><small class="badge">Already saved</small>' : ''}</span>

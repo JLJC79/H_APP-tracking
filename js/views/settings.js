@@ -1,6 +1,8 @@
 // Settings & data: backup export/import, PIN, theme, demo data, storage.
 import { getAll, getSetting, setSetting, clear, STORES } from '../db.js';
-import { buildBackup, backupFileName, validateBackup, applyBackup } from '../backup.js';
+import {
+  buildBackup, backupFileName, validateBackup, applyBackup, encryptBackup, decryptBackup, isEncryptedBackup,
+} from '../backup.js';
 import { hasPin, setPin, clearPin, isValidPin, verifyPin } from '../pin.js';
 import { loadDemo, removeDemo } from '../demo.js';
 import { esc, downloadFile, readFileText, toast, fmtDate } from '../util.js';
@@ -45,6 +47,15 @@ export async function render(el) {
       <p>Your data is stored only in this browser on this device. If you uninstall the app or clear Chrome's site data, it is gone. Export a backup regularly and keep it somewhere private.</p>
       <p class="muted">${labs.length} lab results · ${metrics.length} wearable values · ${fields.length} log fields · ${entries.length} log entries<br>
         Last backup: ${lastExport ? fmtDate(lastExport.slice(0, 10)) : 'never'}</p>
+      <details style="margin-bottom:.75rem"><summary>Protect the backup with a passphrase (optional)</summary>
+        <p class="hint">The file is encrypted (AES-256), so anyone who finds it cannot read it. You need the passphrase to restore it,
+          and it cannot be recovered if you forget it. Leave blank for a normal backup.</p>
+        <div class="grid-2">
+          <div class="field"><label for="bk-pass">Passphrase (8+ characters)</label><input id="bk-pass" type="password" autocomplete="new-password"></div>
+          <div class="field"><label for="bk-pass2">Repeat</label><input id="bk-pass2" type="password" autocomplete="new-password"></div>
+        </div>
+      </details>
+      <p class="error" id="export-error" role="alert"></p>
       <button class="btn btn-primary btn-block" id="export">Export backup (.json)</button>
       <div class="field" style="margin-top:1rem"><label for="import-file">Import a backup file</label>
         <input id="import-file" type="file" accept=".json,application/json"></div>
@@ -133,10 +144,23 @@ export async function render(el) {
 
   // Export
   el.querySelector('#export').addEventListener('click', async () => {
+    const err = el.querySelector('#export-error');
+    err.textContent = '';
+    const pass = el.querySelector('#bk-pass').value;
+    if (pass && pass.length < 8) { err.textContent = 'Use at least 8 characters for the passphrase.'; return; }
+    if (pass && pass !== el.querySelector('#bk-pass2').value) { err.textContent = 'The two passphrases do not match.'; return; }
     const backup = await buildBackup();
-    downloadFile(backupFileName(), JSON.stringify(backup, null, 2));
+    if (pass) {
+      const locked = await encryptBackup(backup, pass);
+      downloadFile(backupFileName().replace(/\.json$/, '-protected.json'), JSON.stringify(locked));
+    } else {
+      downloadFile(backupFileName(), JSON.stringify(backup, null, 2));
+    }
     await setSetting('lastExport', backup.exportedAt);
-    toast('Backup downloaded');
+    el.querySelector('#bk-pass').value = '';
+    el.querySelector('#bk-pass2').value = '';
+    toast(pass ? 'Protected backup downloaded' : 'Backup downloaded');
+    await render(el);
   });
 
   // Import
@@ -144,15 +168,43 @@ export async function render(el) {
     const file = e.target.files[0];
     if (!file) return;
     const panel = el.querySelector('#import-panel');
-    try {
-      const obj = JSON.parse(await readFileText(file));
-      pendingImport = { fileName: file.name, result: validateBackup(obj, fields) };
-    } catch (err) {
+    const showError = (err) => {
       pendingImport = null;
       panel.innerHTML = `<p class="error" role="alert"></p>`;
       panel.firstChild.textContent = err instanceof SyntaxError ? 'This file is not valid JSON.' : err.message;
+    };
+    let obj;
+    try {
+      obj = JSON.parse(await readFileText(file));
+    } catch (err) { showError(err); return; }
+    if (isEncryptedBackup(obj)) {
+      panel.innerHTML = `<form class="card" style="background:var(--surface-2)" id="unlock-form" novalidate>
+        <p><strong>${esc(file.name)}</strong> is a protected backup.</p>
+        <div class="field"><label for="unlock-pass">Passphrase</label><input id="unlock-pass" type="password" autocomplete="off"></div>
+        <p class="error" id="unlock-error" role="alert"></p>
+        <div class="row"><button class="btn btn-primary grow" type="submit">Unlock</button><button class="btn grow" type="button" id="unlock-cancel">Cancel</button></div></form>`;
+      panel.querySelector('#unlock-cancel').addEventListener('click', () => { panel.innerHTML = ''; e.target.value = ''; });
+      panel.querySelector('#unlock-form').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const uerr = panel.querySelector('#unlock-error');
+        uerr.textContent = 'Unlocking…';
+        try {
+          const plain = await decryptBackup(obj, panel.querySelector('#unlock-pass').value);
+          pendingImport = { fileName: file.name, result: validateBackup(plain, fields) };
+        } catch (err) { uerr.textContent = err.message; return; }
+        showSummary();
+      });
       return;
     }
+    try {
+      pendingImport = { fileName: file.name, result: validateBackup(obj, fields) };
+    } catch (err) { showError(err); return; }
+    showSummary();
+  });
+
+  function showSummary() {
+    const panel = el.querySelector('#import-panel');
+    const input = el.querySelector('#import-file');
     const { counts, skipped } = pendingImport.result;
     panel.innerHTML = `<div class="card" style="background:var(--surface-2)">
       <p><strong>${esc(pendingImport.fileName)}</strong>: ${counts.labs} lab results, ${counts.metrics} wearable values, ${counts.logFields} log fields, ${counts.logEntries} log entries.</p>
@@ -163,7 +215,7 @@ export async function render(el) {
         <label class="check"><input type="radio" name="mode" value="replace"> Replace: delete my current data first</label>
       </fieldset>
       <div class="row"><button class="btn btn-primary grow" id="import-go">Import</button><button class="btn grow" id="import-cancel">Cancel</button></div></div>`;
-    panel.querySelector('#import-cancel').addEventListener('click', () => { pendingImport = null; panel.innerHTML = ''; e.target.value = ''; });
+    panel.querySelector('#import-cancel').addEventListener('click', () => { pendingImport = null; panel.innerHTML = ''; input.value = ''; });
     panel.querySelector('#import-go').addEventListener('click', async () => {
       const replace = panel.querySelector('[name="mode"]:checked').value === 'replace';
       if (replace && !confirm('Replace ALL current data with this backup? Export a backup first if unsure.')) return;
@@ -172,7 +224,7 @@ export async function render(el) {
       toast('Import complete');
       await render(el);
     });
-  });
+  }
 
   // PIN
   const pinForm = el.querySelector('#pin-form');

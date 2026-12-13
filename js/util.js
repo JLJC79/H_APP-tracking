@@ -175,3 +175,72 @@ export function prettyName(s) {
   const t = out.join(' ');
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
+
+// ---- Lab result helpers ----
+
+/** True when a lab result has a numeric value (text-only results such as "<5" do not). */
+export function isNumericLab(l) { return Boolean(l) && Number.isFinite(l.value); }
+
+/** A lab result's value as display text: the number, or its text result (e.g. "<5", "Negative"). */
+export function labValue(l) {
+  if (!l) return '–';
+  if (Number.isFinite(l.value)) return fmtNum(l.value);
+  return l.text ? String(l.text) : '–';
+}
+
+/** True when two unit strings are the same, ignoring case and spaces at the ends. */
+export function sameUnits(a, b) { return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(); }
+
+/**
+ * Change from the previous numeric result with the same units, as a short neutral line
+ * ("▲ 0.4 since 3 Mar 2026"). Returns '' when there is nothing to compare.
+ */
+export function changeSince(items) {
+  const sorted = [...items].sort(byDate);
+  const latest = sorted[sorted.length - 1];
+  if (!isNumericLab(latest)) return '';
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const p = sorted[i];
+    if (!isNumericLab(p) || !sameUnits(p.units, latest.units)) continue;
+    return changeLine(latest.value - p.value, `since ${fmtDate(p.date)}`);
+  }
+  return '';
+}
+
+/** "▲ 0.4 since …", "▼ 1.2 …" or "No change …". */
+export function changeLine(diff, suffix, digits = 2) {
+  if (!Number.isFinite(diff)) return '';
+  const r = Number(diff.toFixed(digits));
+  if (r === 0) return `No change ${suffix}`;
+  return `${r > 0 ? '▲' : '▼'} ${fmtNum(Math.abs(r), digits)} ${suffix}`;
+}
+
+/** Adds whole months to an ISO date (clamped to the month's last day). */
+export function addMonths(iso, n) {
+  const d = parseISO(iso);
+  const day = d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + n);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(day, last));
+  return isoDate(d);
+}
+
+/** Whole days from today to an ISO date (negative when in the past). */
+export function daysFromToday(iso) {
+  return Math.round((parseISO(iso) - parseISO(todayISO())) / 86400000);
+}
+
+/** Lower-case name with punctuation and spaces removed, to spot near-duplicate test names. */
+export function nameKey(s) { return String(s).toLowerCase().replace(/[^a-z0-9]+/g, ''); }
+
+/** Unit for a wearable metric, from its name: "hrv_ms" → "ms", "Weight (kg)" → "kg". */
+export function metricUnit(metric) {
+  const s = String(metric).trim();
+  const paren = s.match(/\(([^()]{1,12})\)\s*$/);
+  if (paren) return paren[1].trim();
+  const words = s.replace(/_+/g, ' ').split(/\s+/);
+  const last = words[words.length - 1].toLowerCase();
+  if (words.length > 1 && UNIT_WORDS.has(last)) return last === 'pct' ? '%' : last;
+  return '';
+}

@@ -36,6 +36,13 @@ export function generateDemo() {
     }
   }
 
+  // A text result (not a number), to show how those are kept.
+  for (let k = 0; k < 2; k++) {
+    const date = addDays(today, -(k * 150 + 10));
+    labs.push({ id: `demo-Urine protein-${date}`, test: 'Urine protein', value: null, text: 'Negative', units: '',
+      low: null, high: null, date, notes: 'DEMO – fake value' });
+  }
+
   // Make two of the latest results out of range so the flags are visible in the demo.
   const latestDate = addDays(today, -10);
   for (const l of labs) {

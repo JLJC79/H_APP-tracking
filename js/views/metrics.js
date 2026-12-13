@@ -10,10 +10,9 @@ import { resolvePreset } from '../presets.js';
 import { importedBefore, markImported } from '../labfiles.js';
 import {
   esc, uid, fmtDate, fmtNum, groupBy, byDate, segControl, rangeStart, inRange, mean,
-  readFileText, toast, prettyName,
+  readFileText, toast, prettyName, metricUnit,
 } from '../util.js';
 
-let range = '6m';
 let imp = null; // { queue: File[], results: [], current: { fileName, rows, headerRow, mapping } | null, pendingStart }
 
 export async function render(el, params) {
@@ -45,16 +44,23 @@ async function renameMetric(from, to) {
   if (keys.includes(`metric:${from}`)) {
     await setSetting('overviewKeys', [...new Set(keys.map((k) => (k === `metric:${from}` ? `metric:${to}` : k)))]);
   }
+  const hidden = await getSetting('hiddenMetrics', []);
+  if (hidden.includes(from)) await setSetting('hiddenMetrics', hidden.filter((k) => k !== from));
   return rows.length;
 }
 
 async function renderList(el) {
   const all = await getAll('metrics');
   const starred = new Set(await getSetting('overviewKeys', []));
-  const groups = [...groupBy(all, (m) => m.metric).entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const hidden = new Set(await getSetting('hiddenMetrics', []));
+  const smooth = await getSetting('metricsSmooth', false);
+  const range = await getSetting('metricsRange', '6m');
+  const allGroups = [...groupBy(all, (m) => m.metric).entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const groups = allGroups.filter(([metric]) => !hidden.has(metric));
+  const hiddenGroups = allGroups.filter(([metric]) => hidden.has(metric));
   const start = rangeStart(range);
 
-  if (!groups.length) {
+  if (!allGroups.length) {
     el.innerHTML = `<div class="card empty-state">
       <h2>No wearable data yet</h2>
       <p>Export a CSV from your wearable's app (or Google Fit / Health Connect tools), then import it here.
@@ -68,36 +74,72 @@ async function renderList(el) {
       <div class="grow">${segControl('range', range)}</div>
       <a class="btn btn-primary" href="#/metrics/import">Import CSV</a>
     </div>
+    <div class="row" style="margin-bottom:1rem">
+      <label class="check grow" style="margin:0"><input type="checkbox" id="smooth" ${smooth ? 'checked' : ''}> Show 7-day average line</label>
+      ${groups.length > 1 ? `<label class="visually-hidden" for="jump">Go to metric</label>
+        <select id="jump" style="max-width:50%"><option value="">Go to…</option>
+          ${groups.map(([metric]) => `<option value="${esc(metric)}">${esc(prettyName(metric))}</option>`).join('')}</select>` : ''}
+    </div>
     ${groups.map(([metric, items]) => {
       const pts = items.filter((p) => inRange(p.date, start)).sort(byDate);
       const last = items.sort(byDate)[items.length - 1];
       const avg = mean(pts.map((p) => p.value));
       const key = `metric:${metric}`;
-      return `<section class="card">
+      const unit = metricUnit(metric);
+      const u = unit ? ` ${esc(unit)}` : '';
+      return `<section class="card" data-metric-card="${esc(metric)}">
         <div class="card-head"><h2>${esc(prettyName(metric))}</h2>
           <button class="btn btn-sm btn-ghost" data-star="${esc(key)}" aria-pressed="${starred.has(key)}"
             aria-label="Show ${esc(prettyName(metric))} on overview">${starred.has(key) ? '★ On overview' : '☆ Overview'}</button></div>
-        <p class="muted">Latest ${fmtNum(last.value)} on ${fmtDate(last.date)} · average in range ${fmtNum(avg)} · ${pts.length} day${pts.length === 1 ? '' : 's'}</p>
+        <p class="muted">Latest ${fmtNum(last.value)}${u} on ${fmtDate(last.date)} · average in range ${fmtNum(avg)}${u} · ${pts.length} day${pts.length === 1 ? '' : 's'}</p>
         <div data-chart data-metric="${esc(metric)}"></div>
-        ${dataTable(pts)}
+        ${smooth ? '<div class="chart-legend"><span><span class="sw" style="background:var(--series)"></span>7-day average</span><span><span class="sw" style="background:var(--series);opacity:.35"></span>Daily values</span></div>' : ''}
+        ${dataTable(pts, unit)}
         <p class="hint">Stored as “${esc(metric)}”</p>
         <div class="row" style="margin-top:.5rem">
+          <button class="btn btn-sm" data-hide="${esc(metric)}">Hide</button>
           <button class="btn btn-sm" data-rename="${esc(metric)}">Rename / merge</button>
           <button class="btn btn-sm btn-danger" data-del="${esc(metric)}">Delete all data</button>
         </div>
       </section>`;
-    }).join('')}`;
+    }).join('')}
+    ${!groups.length ? '<div class="card empty-state"><p>All metrics are hidden.</p></div>' : ''}
+    ${hiddenGroups.length ? `<section class="card">
+      <h2>Hidden metrics (${hiddenGroups.length})</h2>
+      <p class="hint">Hidden here only. Their data is kept, and they still appear on Overview if starred.</p>
+      <ul class="list">${hiddenGroups.map(([metric, items]) => `<li><span class="grow">${esc(prettyName(metric))}
+        <small> · ${items.length} value${items.length === 1 ? '' : 's'}</small></span>
+        <button class="btn btn-sm" data-show="${esc(metric)}">Show</button></li>`).join('')}</ul>
+    </section>` : ''}`;
 
   el.querySelectorAll('[data-chart]').forEach((c) => {
     const metric = c.dataset.metric;
     const pts = all.filter((p) => p.metric === metric && inRange(p.date, start));
-    c._pending = { points: pts, label: prettyName(metric) };
+    c._pending = { points: pts, label: prettyName(metric), unit: metricUnit(metric), smooth };
   });
+  const redraw = async () => { await renderList(el); afterMount(el); };
   el.querySelectorAll('[data-range]').forEach((b) => b.addEventListener('click', async () => {
-    range = b.dataset.range;
-    await renderList(el);
-    afterMount(el);
+    await setSetting('metricsRange', b.dataset.range);
+    await redraw();
   }));
+  el.querySelector('#smooth')?.addEventListener('change', async (e) => {
+    await setSetting('metricsSmooth', e.target.checked);
+    await redraw();
+  });
+  el.querySelector('#jump')?.addEventListener('change', (e) => {
+    const card = [...el.querySelectorAll('[data-metric-card]')].find((c) => c.dataset.metricCard === e.target.value);
+    if (card) { card.scrollIntoView?.({ behavior: 'smooth', block: 'start' }); card.querySelector('h2')?.focus?.(); }
+    e.target.value = '';
+  });
+  const setHidden = async (metric, hide) => {
+    const set = new Set(await getSetting('hiddenMetrics', []));
+    if (hide) set.add(metric); else set.delete(metric);
+    await setSetting('hiddenMetrics', [...set]);
+    toast(hide ? `${prettyName(metric)} hidden` : `${prettyName(metric)} shown`);
+    await redraw();
+  };
+  el.querySelectorAll('[data-hide]').forEach((b) => b.addEventListener('click', () => setHidden(b.dataset.hide, true)));
+  el.querySelectorAll('[data-show]').forEach((b) => b.addEventListener('click', () => setHidden(b.dataset.show, false)));
   el.querySelectorAll('[data-star]').forEach((b) => b.addEventListener('click', async () => {
     const on = await toggleOverviewKey(b.dataset.star);
     b.setAttribute('aria-pressed', on);

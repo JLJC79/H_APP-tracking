@@ -1,16 +1,57 @@
 // Lab results: grouped list with flags, per-test trend chart, add/edit form.
 // Routes: #/labs · #/labs/test/<name> · #/labs/new[/<name>] · #/labs/edit/<id> · #/labs/visit · #/labs/import
-import { getAll, get, put, putMany, remove } from '../db.js';
+import { getAll, get, put, putMany, remove, getSetting, setSetting } from '../db.js';
 import { lineChart, dataTable } from '../chart.js';
 import { prepareLabFile, labFileCard, saveTicked } from '../labfiles.js';
 import {
-  esc, uid, todayISO, fmtDate, fmtNum, toNum, rangeStatus, statusBadge, rangeText,
+  esc, uid, todayISO, fmtDate, toNum, rangeStatus, statusBadge, rangeText,
   groupBy, byDate, segControl, rangeStart, inRange, isValidISODate, toast, readFileText,
+  labValue, isNumericLab, sameUnits, changeSince, addMonths, daysFromToday, nameKey,
 } from '../util.js';
 
 let detailRange = 'all';
 
 const href = (...parts) => '#/labs/' + parts.map(encodeURIComponent).join('/');
+
+export const RETEST_MONTHS = [1, 3, 6, 12, 24];
+export const DUE_SOON_DAYS = 14;
+
+/**
+ * Retest due date for a test from the saved schedule ({test: months}): months after its latest result.
+ * Returns null when no schedule is set.
+ */
+export function dueInfo(test, latest, schedule) {
+  const months = schedule[test];
+  if (!months || !latest) return null;
+  const due = addMonths(latest.date, months);
+  return { months, due, days: daysFromToday(due) };
+}
+
+/** Short text for a due date: "retest overdue since 3 Mar 2026" or "retest due 3 Mar 2026". */
+export function dueText(d) {
+  if (!d) return '';
+  return d.days < 0 ? `retest overdue since ${fmtDate(d.due)}` : `retest due ${fmtDate(d.due)}`;
+}
+
+/** Turns what was typed in a Value box into { value, text }: a number, or a text result such as "<5". */
+function parseValue(raw) {
+  const t = String(raw || '').trim();
+  const n = toNum(t);
+  return n !== null ? { value: n, text: '' } : { value: null, text: t };
+}
+
+/** Renames a test on every saved result (merging if the new name exists). Returns the count changed. */
+async function renameTest(from, to) {
+  const rows = (await getAll('labs')).filter((l) => l.test === from);
+  await putMany('labs', rows.map((l) => ({ ...l, test: to })));
+  const sched = await getSetting('labSchedule', {});
+  if (sched[from]) {
+    if (!sched[to]) sched[to] = sched[from];
+    delete sched[from];
+    await setSetting('labSchedule', sched);
+  }
+  return rows.length;
+}
 
 /** Latest entry per test, sorted by test name. */
 export function latestByTest(labs) {
@@ -38,6 +79,7 @@ export function afterMount(el) {
 
 async function renderList(el) {
   const groups = latestByTest(await getAll('labs'));
+  const schedule = await getSetting('labSchedule', {});
   const flagged = groups.filter((g) => ['low', 'high'].includes(rangeStatus(g.latest.value, g.latest.low, g.latest.high)));
 
   if (!groups.length) {
@@ -64,14 +106,27 @@ async function renderList(el) {
     <div class="card"><ul class="list" id="lab-list">
       ${groups.map(({ test, items, latest }) => {
         const st = rangeStatus(latest.value, latest.low, latest.high);
+        const change = changeSince(items);
+        const due = dueInfo(test, latest, schedule);
         return `<li data-test="${esc(test.toLowerCase())}">
           <a class="grow" href="${href('test', test)}" style="text-decoration:none;color:inherit">
             <strong>${esc(test)}</strong><br>
-            <span class="num">${fmtNum(latest.value)} ${esc(latest.units)}</span>
+            <span class="num">${esc(labValue(latest))} ${esc(latest.units)}</span>
             <small> · ${fmtDate(latest.date)} · ref ${esc(rangeText(latest.low, latest.high))} · ${items.length} result${items.length === 1 ? '' : 's'}</small>
+            ${change ? `<br><span class="change">${esc(change)}</span>` : ''}
+            ${due && due.days <= DUE_SOON_DAYS ? `<br><small class="badge">${esc(dueText(due))}</small>` : ''}
           </a>${statusBadge(st)}</li>`;
       }).join('')}
     </ul></div>`;
+
+  // Names that differ only by case, spaces or punctuation are probably the same test.
+  const similar = [...groupBy(groups, (g) => nameKey(g.test)).values()].filter((g) => g.length > 1);
+  if (similar.length) {
+    el.querySelector('.card').insertAdjacentHTML('beforebegin', `<div class="card notice">
+      <p><strong>Possible duplicate test names</strong></p>
+      <ul>${similar.map((g) => `<li>${g.map((x) => `<a href="${href('test', x.test)}">${esc(x.test)}</a>`).join(' and ')}</li>`).join('')}</ul>
+      <p class="hint">Open one and use <strong>Rename / merge</strong> to combine them, so their results chart together.</p></div>`);
+  }
 
   el.querySelector('#lab-filter').addEventListener('input', (e) => {
     const q = e.target.value.trim().toLowerCase();
@@ -88,33 +143,79 @@ async function renderDetail(el, test) {
   const start = rangeStart(detailRange);
   const items = all.filter((l) => inRange(l.date, start));
   const latest = all[all.length - 1];
-  const units = latest.units || '';
-  const points = items.map((l) => ({ date: l.date, value: l.value, low: l.low, high: l.high }));
+  // Chart only numeric results in the units of the latest numeric result, so units never mix on one axis.
+  const numeric = all.filter(isNumericLab);
+  const chartRef = numeric[numeric.length - 1] || latest;
+  const units = chartRef.units || '';
+  const charted = items.filter((l) => isNumericLab(l) && sameUnits(l.units, units));
+  const otherUnits = [...new Set(items.filter((l) => isNumericLab(l) && !sameUnits(l.units, units)).map((l) => l.units || 'no units'))];
+  const textCount = items.filter((l) => !isNumericLab(l)).length;
+  const points = charted.map((l) => ({ date: l.date, value: l.value, low: l.low, high: l.high }));
+  const tablePoints = items.map((l) => ({ date: l.date, value: l.value, text: l.text, units: l.units, low: l.low, high: l.high }));
+  const schedule = await getSetting('labSchedule', {});
+  const due = dueInfo(test, latest, schedule);
+  const change = changeSince(all);
+  const notCharted = [
+    otherUnits.length ? `${items.length - charted.length - textCount} result(s) in other units (${otherUnits.map(esc).join(', ')})` : '',
+    textCount ? `${textCount} text result(s)` : '',
+  ].filter(Boolean).join(' and ');
 
   el.innerHTML = `
     <p><a href="#/labs">← All lab results</a></p>
     <div class="card">
       <div class="card-head"><h2>${esc(test)}</h2>${statusBadge(rangeStatus(latest.value, latest.low, latest.high))}</div>
-      <p class="muted">Latest ${fmtNum(latest.value)} ${esc(units)} on ${fmtDate(latest.date)} · reference ${esc(rangeText(latest.low, latest.high, units))}</p>
+      <p class="muted">Latest ${esc(labValue(latest))} ${esc(latest.units || '')} on ${fmtDate(latest.date)} · reference ${esc(rangeText(latest.low, latest.high, latest.units || ''))}
+        ${change ? `<br><span class="change">${esc(change)}</span>` : ''}</p>
       <div class="row" style="margin-bottom:.5rem">${segControl('range', detailRange)}</div>
       <div data-chart></div>
       <div class="chart-legend"><span><span class="sw" style="background:var(--band);border:1px dashed var(--ok)"></span>Reference range (latest)</span>
         <span><span class="sw" style="background:var(--danger)"></span>Out of range</span></div>
-      ${dataTable(points, units)}
+      ${notCharted ? `<p class="hint">Chart shows results in ${esc(units || 'no units')} only. Not charted: ${notCharted}. They are in the table and list below.</p>` : ''}
+      ${dataTable(tablePoints, units)}
+    </div>
+    <div class="card">
+      <h3>Retest reminder</h3>
+      <div class="field"><label for="retest">Retest every</label>
+        <select id="retest"><option value="">Not set</option>
+          ${RETEST_MONTHS.map((n) => `<option value="${n}" ${schedule[test] === n ? 'selected' : ''}>${n} month${n === 1 ? '' : 's'}</option>`).join('')}
+        </select>
+        <p class="hint">${due ? `Next: ${esc(dueText(due))}. ` : ''}Counted from the latest result. Due tests show on Overview from ${DUE_SOON_DAYS} days before.</p></div>
     </div>
     <div class="card">
       <div class="card-head"><h3>Results</h3><a class="btn btn-sm btn-primary" href="${href('new', test)}">+ Add</a></div>
       <ul class="list">${[...all].reverse().map((l) => {
         const st = rangeStatus(l.value, l.low, l.high);
         return `<li><a class="grow" href="${href('edit', l.id)}" style="text-decoration:none;color:inherit">
-          <span class="num"><strong>${fmtNum(l.value)} ${esc(l.units)}</strong></span>
+          <span class="num"><strong>${esc(labValue(l))} ${esc(l.units)}</strong></span>
           <small> · ${fmtDate(l.date)} · ref ${esc(rangeText(l.low, l.high))}</small>
           ${l.notes ? `<br><small>${esc(l.notes)}</small>` : ''}</a>${statusBadge(st)}</li>`;
       }).join('')}</ul>
+      <button class="btn btn-sm" type="button" id="rename" style="margin-top:.75rem">Rename / merge test</button>
     </div>`;
 
   const chartEl = el.querySelector('[data-chart]');
-  chartEl._pending = { points, low: latest.low ?? null, high: latest.high ?? null, unit: units, label: test };
+  chartEl._pending = { points, low: chartRef.low ?? null, high: chartRef.high ?? null, unit: units, label: test };
+
+  el.querySelector('#retest').addEventListener('change', async (e) => {
+    const sched = await getSetting('labSchedule', {});
+    if (e.target.value) sched[test] = Number(e.target.value); else delete sched[test];
+    await setSetting('labSchedule', sched);
+    toast(e.target.value ? 'Retest reminder saved' : 'Retest reminder removed');
+    await renderDetail(el, test);
+    afterMount(el);
+  });
+
+  el.querySelector('#rename').addEventListener('click', async () => {
+    const others = latestByTest(await getAll('labs')).map((g) => g.test).filter((t) => t !== test);
+    const similar = others.filter((t) => nameKey(t) === nameKey(test));
+    const to = (prompt(`Rename “${test}” on all ${all.length} result${all.length === 1 ? '' : 's'} to:\n(Use an existing test name to merge them${similar.length ? `, e.g. ${similar.join(', ')}` : ''}.)`, similar[0] || test) || '').trim();
+    if (!to || to === test) return;
+    const exists = others.includes(to);
+    if (exists && !confirm(`Merge all “${test}” results into “${to}”? Check the units match first.`)) return;
+    const n = await renameTest(test, to);
+    toast(`${exists ? 'Merged' : 'Renamed'} ${n} result${n === 1 ? '' : 's'}`);
+    location.hash = href('test', to);
+  });
 
   el.querySelectorAll('[data-range]').forEach((b) => b.addEventListener('click', async () => {
     detailRange = b.dataset.range;
@@ -128,6 +229,7 @@ async function renderForm(el, entry, prefillTest) {
   const tests = latestByTest(labs);
   const isEdit = Boolean(entry);
   let e = entry || { test: prefillTest || '', value: null, units: '', low: null, high: null, date: todayISO(), notes: '' };
+  const valueShown = e.value ?? e.text ?? '';
   if (!isEdit && prefillTest) {
     const t = tests.find((g) => g.test === prefillTest);
     if (t) e = { ...e, units: t.latest.units, low: t.latest.low, high: t.latest.high };
@@ -144,7 +246,8 @@ async function renderForm(el, entry, prefillTest) {
         <p class="hint">Pick an existing test to reuse its units and reference range.</p></div>
       <div class="grid-2">
         <div class="field"><label for="f-value">Value</label>
-          <input id="f-value" name="value" inputmode="decimal" required value="${v(e.value)}"></div>
+          <input id="f-value" name="value" required value="${esc(valueShown)}" autocomplete="off" aria-describedby="value-hint">
+          <p class="hint" id="value-hint">A number, or text such as &lt;5 or Negative.</p></div>
         <div class="field"><label for="f-units">Units</label>
           <input id="f-units" name="units" value="${esc(e.units)}" autocomplete="off"></div>
         <div class="field"><label for="f-low">Reference low</label>
@@ -176,10 +279,11 @@ async function renderForm(el, entry, prefillTest) {
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const err = form.querySelector('#form-error');
+    const parsed = parseValue(form.value.value);
     const rec = {
       id: isEdit ? e.id : uid(),
       test: form.test.value.trim(),
-      value: toNum(form.value.value),
+      value: parsed.value,
       units: form.units.value.trim(),
       low: toNum(form.low.value),
       high: toNum(form.high.value),
@@ -187,7 +291,8 @@ async function renderForm(el, entry, prefillTest) {
       notes: form.notes.value.trim(),
     };
     if (!rec.test) { err.textContent = 'Enter a test name.'; form.test.focus(); return; }
-    if (rec.value === null) { err.textContent = 'Enter a numeric value.'; form.value.focus(); return; }
+    if (rec.value === null && !parsed.text) { err.textContent = 'Enter a value.'; form.value.focus(); return; }
+    if (parsed.text) rec.text = parsed.text;
     if (form.low.value.trim() && rec.low === null) { err.textContent = 'Reference low must be a number.'; return; }
     if (form.high.value.trim() && rec.high === null) { err.textContent = 'Reference high must be a number.'; return; }
     if (rec.low !== null && rec.high !== null && rec.low > rec.high) { err.textContent = 'Reference low is above reference high.'; return; }
@@ -220,7 +325,7 @@ async function renderVisit(el) {
         <input name="test" aria-label="Test" list="test-names" value="${esc(r.test || '')}" autocomplete="off" autocapitalize="words"></div>
         <button class="btn btn-sm btn-ghost" type="button" data-remove aria-label="Remove this row">✕</button></div>
       <div class="grid-4">
-        <div class="field"><label aria-hidden="true">Value</label><input name="value" aria-label="Value" inputmode="decimal" value="${v(r.value)}"></div>
+        <div class="field"><label aria-hidden="true">Value</label><input name="value" aria-label="Value (number or text)" value="${v(r.value)}" autocomplete="off"></div>
         <div class="field"><label aria-hidden="true">Units</label><input name="units" aria-label="Units" value="${esc(r.units || '')}" autocomplete="off"></div>
         <div class="field"><label aria-hidden="true">Ref low</label><input name="low" aria-label="Ref low" inputmode="decimal" value="${v(r.low)}"></div>
         <div class="field"><label aria-hidden="true">Ref high</label><input name="high" aria-label="Ref high" inputmode="decimal" value="${v(r.high)}"></div>
@@ -230,7 +335,7 @@ async function renderVisit(el) {
     <p><a href="#/labs">← All lab results</a></p>
     <form class="card" id="visit-form" novalidate>
       <h2>Add a visit</h2>
-      <p class="muted">Enter all results from one visit or lab report. Rows without a value are ignored.</p>
+      <p class="muted">Enter all results from one visit or lab report. Rows without a value are ignored. A value can be a number, or text such as &lt;5 or Negative.</p>
       <div class="grid-2">
         <div class="field"><label for="v-date">Date</label>
           <input id="v-date" name="date" type="date" required value="${esc(todayISO())}"></div>
@@ -306,12 +411,13 @@ async function renderVisit(el) {
       const raw = (n) => q(row, n).value.trim();
       if (!raw('value')) continue; // blank value: row ignored
       const fail = (msg, field) => { row.classList.add('row-error'); err.textContent = `Row ${i + 1}: ${msg}`; q(row, field).focus(); };
+      const parsed = parseValue(raw('value'));
       const rec = {
-        id: uid(), test: raw('test'), value: toNum(raw('value')), units: raw('units'),
+        id: uid(), test: raw('test'), value: parsed.value, units: raw('units'),
         low: toNum(raw('low')), high: toNum(raw('high')), date, notes,
       };
+      if (parsed.text) rec.text = parsed.text;
       if (!rec.test) return fail('enter a test name.', 'test');
-      if (rec.value === null) return fail('the value must be a number.', 'value');
       if (raw('low') && rec.low === null) return fail('reference low must be a number.', 'low');
       if (raw('high') && rec.high === null) return fail('reference high must be a number.', 'high');
       if (rec.low !== null && rec.high !== null && rec.low > rec.high) return fail('reference low is above reference high.', 'low');
